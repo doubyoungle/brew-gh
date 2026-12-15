@@ -1,0 +1,187 @@
+#!/bin/bash
+# Native Homebrew owns the install plan. Only prefill checksum-pinned downloads.
+set -euo pipefail
+mirror=${BREW_GH_MIRROR:-https://gh-proxy.org}
+mirror=${mirror%/}
+
+fail() { printf 'brew-gh: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'HELP'
+用法
+  brew-gh install|reinstall|fetch [选项] 软件名 ...
+  brew-gh upgrade [选项] [软件名 ...]
+  brew-gh upgrade --dry-run
+  brew-gh upgrade --cask --greedy
+  brew-gh install wget rectangle
+
+直接使用 brew-gh 时，Formula 预编译包使用 GH-Proxy 的 GHCR 镜像。
+zsh 的 brew 别名保留已有的预编译包镜像。brew-native 可绕过本脚本。
+公开的 GitHub Release、归档和 Raw 文件按 SHA-256 校验后写入缓存。
+BREW_GH_MIRROR 可设置 GitHub 文件镜像的 HTTPS 前缀。其他命令原样转发。
+HELP
+}
+
+verify_file() {
+  [[ $(shasum -a 256 < "$1" | cut -d ' ' -f1) == "$2" ]]
+}
+
+# One subshell per file keeps cleanup local even on interruption.
+cache_file() (
+  local name=$1 url=$2 sha=$3 cache key target existing tmp code
+  [[ $sha =~ ^[a-f0-9]{64}$ ]] || return 0
+  # Only public, uncredentialed URLs. Do not pass signed queries or custom headers.
+  [[ $url =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(releases/(download/|latest/download/)|archive/)[A-Za-z0-9_.+@%/-]+$ ||
+     $url =~ ^https://raw\.githubusercontent\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.+@%/-]+$ ]] || return 0
+  [[ $url != */ && $url != */../* && $url != */./* ]] || return 0
+  [[ $mirror =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]+)?$ ]] ||
+    fail 'BREW_GH_MIRROR 必须为不含凭据的 HTTPS 地址。'
+  cache=$(brew --cache)
+  [[ $cache == /* ]] || fail '无法获取 Homebrew 缓存目录。'
+  cache=$cache/downloads
+  mkdir -p "$cache"
+  key=$(printf '%s' "$url" | shasum -a 256 | cut -d ' ' -f1)
+  target="$cache/$key--${url##*/}"
+  for existing in "$cache/$key"--*; do
+    [[ -f $existing && $existing != *.incomplete ]] || continue
+    verify_file "$existing" "$sha" || fail "$name：已有缓存校验失败，未覆盖文件。"
+    if [[ $quiet == 0 ]]; then printf '%s：已复用通过校验的缓存。\n' "$name" >&2; fi
+    return 0
+  done
+  tmp=$(mktemp "$cache/.brew-gh.XXXXXXXX")
+  trap 'unlink "$tmp"' EXIT
+  local progress=--progress-bar
+  if [[ $quiet == 1 ]]; then
+    progress=--silent
+  else
+    printf 'brew-gh: %s → %s\n' "$name" "$mirror" >&2
+  fi
+  curl -q --fail --location --proto '=https' --proto-redir '=https' \
+      --connect-timeout 15 --retry 2 "$progress" --show-error --output "$tmp" "$mirror/$url" || {
+    code=$?
+    if (( code >= 128 )); then exit "$code"; fi
+    printf 'brew-gh: %s 镜像下载失败，交由 Homebrew 处理。\n' "$name" >&2
+    return 0
+  }
+  verify_file "$tmp" "$sha" || fail "$name：镜像文件 SHA-256 不符，已停止。"
+  ln "$tmp" "$target"
+)
+
+# Visit declared Cask dependencies once. Native bottle routing also covers Formula dependencies.
+visited=' '
+prepare_package() {
+  local name=$1 type=$2 role=$3 data package deps dep url sha
+  [[ $name =~ ^(homebrew/(core|cask)/)?[a-z0-9][a-z0-9+@._-]*$ ]] || return 0
+  [[ $visited != *" $type:$name "* ]] || return 0
+  visited+="$type:$name "
+  local -a info=(info --json=v2)
+  if [[ $type != both ]]; then info+=("--$type"); fi
+  if ! data=$(brew "${info[@]}" "$name"); then
+    printf 'brew-gh: 无法预读 %s，交由 Homebrew 处理。\n' "$name" >&2
+    return 0
+  fi
+  package=$(jq -c '
+    if (.formulae | length) > 0 then
+      .formulae[0] | select(.tap == "homebrew/core" and .disabled != true) |
+      {formula:true, installed:((.installed | length) > 0), outdated,
+       bottles:((.bottle.stable.files | length) > 0),
+       url:.urls.stable.url, sha256:.urls.stable.checksum}
+    else
+      .casks[0] | select(.tap == "homebrew/cask" and .disabled != true)
+    end
+  ' <<<"$data")
+  [[ -n $package ]] || return 0
+  if [[ $role == dependency || $action == install ]] &&
+      jq -e '.installed and (.outdated != true)' <<<"$package" >/dev/null; then
+    return 0
+  fi
+  if [[ $deps_enabled == 1 ]]; then
+    deps=$(jq -r '(.depends_on.cask // []) | if type == "array" then .[] else . end' <<<"$package")
+    while IFS= read -r dep; do
+      [[ -n $dep ]] || continue
+      prepare_package "$dep" cask dependency </dev/null
+    done <<<"$deps"
+  fi
+  [[ $only_deps == 0 || $role == dependency ]] || return 0
+  if [[ $source_build == 0 ]] && jq -e '.formula and .bottles' <<<"$package" >/dev/null; then
+    return 0
+  fi
+  url=$(jq -r 'select(((.url_specs // {}) | keys - ["verified","user_agent"]) == []) | .url // empty' <<<"$package")
+  sha=$(jq -r '.sha256 // empty' <<<"$package")
+  cache_file "$name" "$url" "$sha"
+}
+
+prepare_upgrades() {
+  local status=0 report candidates name
+  if [[ $kind == formula && $source_build == 0 ]]; then return; fi
+  if [[ $named == 0 && $kind == both ]]; then query+=(--cask); fi
+  if [[ $named == 1 || $greedy == 1 ]]; then query+=(--greedy); fi
+  # A named outdated package makes brew outdated return 1 even on success.
+  report=$(brew "${query[@]}") || status=$?
+  if [[ $status != 0 && ( $status != 1 || $named != 1 ) ]]; then
+    fail '无法获取待升级清单，已停止。'
+  fi
+  candidates=$(jq -er --arg source "$source_build" '
+    if (.casks | type) != "array" then error("缺少 Cask 清单") end |
+    [.casks[] | select(.pinned != true) | "cask " + .name] +
+    [(.formulae // [])[] | select($source == "1" and .pinned != true) | "formula " + .name]
+    | unique | join("\n")
+  ' <<<"$report") || fail '无法解析待升级清单，已停止。'
+  export HOMEBREW_NO_AUTO_UPDATE=1
+  local type
+  while read -r type name; do
+    [[ -n $name ]] || continue
+    prepare_package "$name" "$type" root </dev/null
+  done <<<"$candidates"
+}
+
+wrapped=0
+if [[ ${1:-} == --wrap ]]; then wrapped=1; shift; fi
+case ${1:-} in
+  -h|--help|'') if [[ $wrapped == 0 ]]; then usage; exit 0; fi; exec brew "$@" ;;
+  upgrade|install|reinstall|fetch) action=$1; shift ;;
+  *) exec brew "$@" ;;
+esac
+
+kind=both named=0 greedy=0 quiet=0 source_build=0 deps_enabled=1 only_deps=0
+query=(outdated --json=v2)
+names=()
+if [[ $action == fetch ]]; then deps_enabled=0; fi
+for arg in "$@"; do
+  case $arg in
+    -h|--help|--dry-run|--HEAD|--all-platforms|--os*|--arch*|--bottle-tag*|--language*|--caskroom|--debugger)
+      exec brew "$action" "$@" ;;
+    --formula|--formulae|--vulnerable) kind=formula; query+=(--formula) ;;
+    --cask|--casks) kind=cask; query+=(--cask) ;;
+    --greedy) greedy=1 ;;
+    --greedy-latest|--greedy-auto-updates|--minimum-version=*|--min-version=*) query+=("$arg") ;;
+    --quiet) quiet=1 ;;
+    --build-from-source|--build-bottle) source_build=1 ;;
+    --ignore-dependencies|--skip-cask-deps) deps_enabled=0 ;;
+    --only-dependencies) only_deps=1 ;;
+    --deps) deps_enabled=1 ;;
+    --force) if [[ $action == fetch ]]; then exec brew "$action" "$@"; fi ;;
+    --*) ;;
+    -*) [[ $arg != *n* && $arg != *h* ]] || exec brew "$action" "$@"
+        if [[ $action == fetch && $arg == *f* ]]; then exec brew "$action" "$@"; fi
+        [[ $arg != *g* ]] || greedy=1
+        [[ $arg != *q* ]] || quiet=1
+        [[ $arg != *s* ]] || source_build=1 ;;
+    *) named=1; names+=("$arg"); query+=("$arg") ;;
+  esac
+done
+
+# Keep an existing bottle mirror for normal zsh use. Explicit brew-gh uses GHCR.
+if [[ $wrapped == 0 || ( -z ${HOMEBREW_BOTTLE_DOMAIN:-} && -z ${HOMEBREW_ARTIFACT_DOMAIN:-} ) ]]; then
+  if [[ $kind != cask ]]; then
+    unset HOMEBREW_BOTTLE_DOMAIN HOMEBREW_DOCKER_REGISTRY_TOKEN
+    export HOMEBREW_DOCKER_REGISTRY_BASIC_AUTH_TOKEN=none
+    export HOMEBREW_ARTIFACT_DOMAIN=https://gh-proxy.org/v2/docker/ghcr.io
+    export HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK=1
+  fi
+fi
+if [[ $action == upgrade ]]; then
+  prepare_upgrades
+elif [[ $named == 1 ]]; then
+  for name in "${names[@]}"; do prepare_package "$name" "$kind" root; done
+fi
+exec brew "$action" "$@"
