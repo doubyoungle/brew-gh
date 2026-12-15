@@ -1,12 +1,20 @@
+<div align="center">
+
 # brew-gh
 
-用 GH-Proxy 加速 Homebrew 从 GitHub 下载的公开文件，支持安装、重装、批量升级和单独下载。适合已经配置了 Homebrew 镜像，但下载 GitHub Releases 上的 Mac 应用仍然很慢的用户。
+Speed up Homebrew downloads from GitHub with GH-Proxy.
 
-`brew-gh` 会先对照 Homebrew 提供的 SHA-256 校验下载文件，再写入 Homebrew 缓存。安装、依赖解析和升级仍由 Homebrew 执行。脚本不修改 Homebrew 源码、配方或 Cask 清单。
+**English** · [简体中文](README_zh_CN.md)
 
-## 快速开始
+</div>
 
-面向 macOS 和 Bash，依赖 Homebrew、Git、`jq`、`curl` 和 `shasum`。使用前先确认这些命令在当前终端可用。如果缺少 `jq`，可先执行 `brew install jq`。
+A Homebrew mirror can speed up prebuilt packages while Mac apps hosted on GitHub Releases still download slowly. `brew-gh` handles those files when you install, reinstall, upgrade, or fetch packages.
+
+The script checks each file against the SHA-256 checksum supplied by Homebrew before adding it to the Homebrew cache. Homebrew handles dependency resolution, installation, and upgrades. The script leaves Homebrew's source code, formulae, and casks unchanged.
+
+## Quick start
+
+On macOS, you'll need Bash, Homebrew, Git, `jq`, `curl`, and `shasum`. If you're missing `jq`, run `brew install jq` first.
 
 ```sh
 git clone https://github.com/doubyoungle/brew-gh.git
@@ -15,20 +23,20 @@ cd brew-gh
 ./brew-gh fetch --cask rectangle
 ```
 
-最后一条命令只下载，不安装。首次下载时可以看到镜像地址。再次执行时，如果文件仍在缓存中且校验通过，脚本会直接复用。
+The last command downloads Rectangle without installing it. On a fresh download, you'll see the mirror URL. Run it again to reuse the cached file after its checksum passes.
 
-确认可用后，将脚本安装到用户目录。若已有同名文件，先检查是否需要备份。
+To install the script for your user account, run the following commands. If you already have a file at the destination, back it up first if needed.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 install -m 755 ./brew-gh "$HOME/.local/bin/brew-gh"
 ```
 
-如果 `~/.local/bin` 不在 `PATH` 中，可以直接使用下面的 zsh 别名，或通过 `"$HOME/.local/bin/brew-gh"` 调用。安装后的脚本可以独立运行。
+The installed script runs independently of the cloned repository. If `~/.local/bin` isn't on your `PATH`, use `"$HOME/.local/bin/brew-gh"` or set up the aliases below.
 
-## 在 zsh 中保留原来的用法
+## Keep using `brew` in zsh
 
-可选。检查已有别名后，把下面这段加入 `~/.zshrc`，新开一个终端即可。
+This step is optional. Check for conflicting aliases, add the following block to `~/.zshrc`, and open a new terminal.
 
 ```zsh
 # >>> brew-gh >>>
@@ -40,74 +48,76 @@ fi
 # <<< brew-gh <<<
 ```
 
-| 命令 | GitHub 文件 | Formula 预编译包（Bottle） |
+| Command | GitHub files | Prebuilt packages (bottles) |
 | --- | --- | --- |
-| `brew`（启用别名后） | 对符合条件的文件使用 GH-Proxy | 保留环境变量中已有的镜像，未设置时使用 GH-Proxy 的 GHCR 镜像 |
-| `brew-gh` | 同上 | 对普通 Formula 操作使用 GH-Proxy 的 GHCR 镜像 |
-| `brew-native` | 由 Homebrew 处理 | 由 Homebrew 处理 |
+| `brew` with the alias | Uses GH-Proxy for eligible files | Keeps your existing mirror or uses GH-Proxy's GitHub Container Registry (GHCR) mirror if none is set |
+| `brew-gh` | Uses GH-Proxy for eligible files | Uses GH-Proxy's GHCR mirror for standard formula operations |
+| `brew-native` | Uses Homebrew's own settings | Uses Homebrew's own settings |
 
-`--wrap` 检查当前环境中的 `HOMEBREW_BOTTLE_DOMAIN` 和 `HOMEBREW_ARTIFACT_DOMAIN`。只在 `brew.env` 中配置的变量可能无法提前被脚本识别。显式指定 `--cask` 时脚本不会切换 Bottle 镜像。
+In `--wrap` mode, the script checks the current environment for `HOMEBREW_BOTTLE_DOMAIN` and `HOMEBREW_ARTIFACT_DOMAIN`. It may miss settings defined only in `brew.env`. Passing `--cask` explicitly leaves the bottle mirror unchanged.
 
-别名只影响加载了它们的交互式 zsh。其他脚本或图形应用直接启动的 Homebrew 不受影响。
+These aliases apply only to interactive zsh sessions that load them. Scripts and GUI apps that invoke Homebrew directly keep their usual behavior.
 
-## 常用命令
+## Common commands
 
 ```sh
-# 只预览升级计划，不通过脚本预下载
+# Preview upgrades without prefetching files through brew-gh
 brew-gh upgrade --dry-run
 
-# 批量升级，或只升级特定软件
+# Upgrade all eligible packages, one category, or selected packages
 brew-gh upgrade
 brew-gh upgrade --cask --greedy
 brew-gh upgrade --formula
 brew-gh upgrade wget rectangle
 
-# 安装、重装和仅下载
+# Install, reinstall, or download without installing
 brew-gh install wget rectangle
 brew-gh reinstall --cask rectangle
 brew-gh fetch --cask rectangle
 ```
 
-`--greedy` 会让 Homebrew 也检查标记为自动更新或版本为 `latest` 的应用。脚本会跳过升级清单中已锁定的软件。若关闭了 Homebrew 自动更新，可先执行 `brew update` 刷新索引。像 `update`、`search`、`info` 这样的其他子命令会原样转发。
+With `--greedy`, Homebrew also checks casks that update themselves or use the version `latest`. The script skips pinned packages in the upgrade list. If you've disabled Homebrew's automatic updates, run `brew update` first to refresh the index. Other subcommands, including `update`, `search`, and `info`, pass through unchanged.
 
-### 更换 GitHub 文件镜像
+### Choose a GitHub file mirror
 
-默认前缀为 `https://gh-proxy.org`。自定义服务需要接受「镜像前缀 + 斜杠 + 完整 HTTPS 原始地址」这种链接格式。将示例域名替换为你信任的服务。
+The default prefix is `https://gh-proxy.org`. A custom mirror must accept the full original HTTPS URL appended to its prefix after a slash. Replace the example host with a service you trust.
 
 ```sh
 BREW_GH_MIRROR=https://mirror.example.org brew-gh fetch --cask rectangle
 ```
 
-这个变量只控制 GitHub 文件的下载前缀。预编译包使用单独的容器仓库路径 `https://gh-proxy.org/v2/docker/ghcr.io`，不随此变量变化。
+`BREW_GH_MIRROR` controls only the GitHub file prefix. It doesn't change the separate registry endpoint for bottles, `https://gh-proxy.org/v2/docker/ghcr.io`.
 
-## 下载范围与失败处理
+## Coverage and failure handling
 
-- **公开文件**。脚本根据 `brew info --json=v2` 读取官方 `homebrew/cask` 和 `homebrew/core` 的元数据，匹配 GitHub Releases、源码归档及 `raw.githubusercontent.com` 文件。只有具备固定 SHA-256 的匹配文件才会预下载。
-- **依赖**。支持递归检查清单中声明的 Cask 依赖。Formula 的预编译依赖由 Homebrew 按选定镜像下载。动态生成的资源、额外补丁和所有构建依赖不保证覆盖。
-- **透传**。第三方 Tap、厂商站点、带查询参数或需自定义认证头的文件，以及缺少固定校验值的 Cask 都交给 Homebrew。部分参数（如 `--HEAD`、`--all-platforms` 和 `fetch --force`）会跳过脚本的预下载流程。
-- **镜像不可用**。普通文件下载失败时，脚本会提示并交给 Homebrew 处理，可能访问原站。脚本主动设置 GHCR 镜像时会禁止自动回退。需要使用原有线路时可执行 `brew-native`，或直接调用 Homebrew 的可执行文件。
-- **校验失败**。脚本会终止当前操作，不会覆盖校验失败的已有缓存。请先核对软件版本、下载来源和 Homebrew 元数据。
-- **信任边界**。镜像服务可以看到所请求的公开 URL。请选用可信服务。文件校验依赖 Homebrew 元数据，无法替代对软件发布者的信任。
+- **Public files.** The script reads metadata from the official `homebrew/cask` and `homebrew/core` taps using `brew info --json=v2`. It prefetches matching GitHub release assets, source archives, and files on `raw.githubusercontent.com` only when Homebrew provides a fixed SHA-256 checksum.
+- **Dependencies.** The script recursively checks declared cask dependencies. Homebrew downloads bottled formula dependencies through the selected mirror. Dynamically generated resources, patches, and some build dependencies may use their original sources.
+- **Direct downloads.** Homebrew handles third-party taps, vendor sites, URLs with query strings, files requiring custom authentication headers, and casks without fixed checksums. Options such as `--HEAD`, `--all-platforms`, and `fetch --force` skip prefetching.
+- **Mirror failures.** If a file download fails, the script warns you and lets Homebrew retry, potentially from the original host. When the script sets the GHCR mirror, it disables automatic fallback for bottles. Use `brew-native` or the Homebrew executable directly to bypass the script.
+- **Checksum mismatches.** The script stops and leaves existing cache entries untouched. Check the package version, download source, and Homebrew metadata before retrying.
+- **Privacy and trust.** The mirror can see the public URLs you request. Choose a service you trust. Checksums verify that files match Homebrew's metadata. You still need to trust the software publisher.
 
-脚本会在 Homebrew 的最终安装确认前预下载部分文件。若只想了解升级范围，请用 `--dry-run`。缓存命名依赖 Homebrew 的实现，版本变动可能导致重复下载。
+The script may download files before Homebrew asks you to confirm installation. To preview upgrades, use `--dry-run`. If a future Homebrew version changes its cache naming scheme, Homebrew may download files again.
 
-## 测试
+## Tests
 
-在克隆的仓库中运行以下命令，无需先安装脚本。
+Run the checks from the cloned repository. You don't need to install the script first.
 
 ```sh
 /bin/bash -n brew-gh
 /bin/bash tests/upgrade.sh
 ```
 
-测试使用临时目录和模拟的 `brew`、`curl`，覆盖混合升级、缓存复用、依赖去重、镜像故障、校验失败和参数转发。不会联网或实际安装软件。
+The offline tests use a temporary directory and mock `brew` and `curl` commands. They cover mixed upgrades, cache reuse, dependency deduplication, mirror failures, checksum mismatches, and argument forwarding. They don't install software.
 
-## 更新与卸载
+## Update or uninstall
 
-更新时在仓库目录执行 `git pull --ff-only`，检查变更后重新运行上面的 `install` 命令。卸载时，从 `~/.zshrc` 删除上述别名块，移除 `~/.local/bin/brew-gh`，然后新开终端。Homebrew 和已安装的软件会保留。
+To update, run `git pull --ff-only` in the cloned repository, review the changes, and repeat the `install` command above.
 
-## 相关项目
+To uninstall, remove the alias block from `~/.zshrc`, delete `~/.local/bin/brew-gh`, and open a new terminal. Homebrew and your installed packages stay in place.
 
-- [Homebrew](https://brew.sh/) 和 [命令手册](https://docs.brew.sh/Manpage)
+## Related projects
+
+- [Homebrew](https://brew.sh/) and its [command reference](https://docs.brew.sh/Manpage)
 - [GH-Proxy](https://gh-proxy.org/)
-- [abgox/scoop-tools](https://gitee.com/abgox/scoop-tools)，安装和更新时使用镜像的思路来源
+- [abgox/scoop-tools](https://gitee.com/abgox/scoop-tools), which inspired the use of mirrors during installation and upgrades
