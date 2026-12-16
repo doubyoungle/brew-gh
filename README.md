@@ -10,7 +10,7 @@ Download Homebrew packages with aria2, using GH-Proxy for GitHub and direct link
 
 A Homebrew mirror can speed up prebuilt packages while Mac apps still download slowly. During installs, reinstalls, upgrades, and fetches, `brew-gh` queues eligible files from GitHub and software vendors together. Vendor URLs go directly to the publisher or its CDN, without a GH-Proxy prefix.
 
-The script checks each file against the SHA-256 checksum supplied by Homebrew before adding it to the Homebrew cache. Homebrew handles dependency resolution, installation, and upgrades. The script leaves Homebrew's source code, formulae, and casks unchanged.
+When Homebrew supplies a SHA-256 checksum, the download must match it. For vendor casks such as Google Chrome that declare `sha256 :no_check`, `brew-gh` checks the file size and server metadata before sharing the download with Homebrew. Homebrew still handles dependency resolution, installation, and upgrades. The script leaves Homebrew's source code, formulae, and casks unchanged.
 
 ## Quick start
 
@@ -90,6 +90,24 @@ brew-gh fetch --cask rectangle
 
 With `--greedy`, Homebrew also checks casks that update themselves or use the version `latest`. The script skips pinned packages in the upgrade list. If you've disabled Homebrew's automatic updates, run `brew update` first to refresh the index. Other subcommands, including `update`, `search`, and `info`, pass through unchanged.
 
+## Google Chrome and other `no_check` casks
+
+**Enabled by default.** Some vendors replace the installer at a fixed URL. For eligible casks in `homebrew/cask`, `brew-gh` downloads directly from the vendor with aria2 or curl. You can try this without installing Chrome.
+
+```sh
+brew-gh fetch --cask google-chrome
+brew-gh fetch --cask google-chrome
+
+# Leave no_check downloads to Homebrew for one upgrade
+BREW_GH_NO_CHECK=0 brew-gh upgrade --cask --greedy
+```
+
+With an empty cache, the first command downloads the installer once. If the remote file and cache are unchanged, the second command uses the same file. Both the script and Homebrew may send `HEAD` requests to check headers. These requests don't transfer the installer. For auto-updating apps such as Chrome, use `--greedy` to include them in a bulk upgrade.
+
+- **Cache reuse** — The script checks `Content-Length`, `Last-Modified`, and the ETag when present. It checks the headers again after downloading, matches the file's modification time to the server's, and places the file in `$(brew --cache)/downloads/` under the original URL's cache key. A change in those values triggers a fresh download.
+- **Local integrity** — For an existing Homebrew download without a record, the script checks size and modification time first. It saves the server metadata and a local SHA-256 digest in `$(brew --cache)/brew-gh/<url-hash>.no_check`. This detects later local changes. It cannot authenticate the first download. Homebrew's normal quarantine and installation checks still apply.
+- **Fallbacks** — The script leaves the file to Homebrew if the initial HTTPS header check fails, curl lacks `%header` support, size or modification time is missing, the cask needs a custom user agent, or you request `--require-sha`. It never sends `no_check` downloads through GH-Proxy. If the file is the wrong size, looks like a text error page, or fails the second header check, the script stops and preserves the old cache.
+
 ## Parallel downloads
 
 The script queues eligible GitHub and vendor files in one aria2 batch, skipping verified cache entries. By default, it downloads **up to 3 files at once with up to 4 connections per file**. Small files and servers without byte-range support may use fewer connections. The downloader name appears next to the destination host unless you pass `--quiet`.
@@ -99,7 +117,8 @@ The script queues eligible GitHub and vendor files in one aria2 batch, skipping 
 | `BREW_GH_DOWNLOADER` | `auto` | `auto` and `aria2` prefer `aria2c` on `PATH`. Use `curl` to force sequential downloads. |
 | `BREW_GH_CONCURRENCY` | `3` | Maximum simultaneous files in aria2, from 1 to 16 |
 | `BREW_GH_CONNECTIONS` | `4` | Maximum connections per file in aria2, from 1 to 16 |
-| `BREW_GH_VENDOR` | `1` | Set to `0` to leave vendor downloads to Homebrew while keeping GitHub acceleration. |
+| `BREW_GH_VENDOR` | `1` | Set to `0` to leave all vendor downloads, including `no_check`, to Homebrew. GitHub acceleration stays enabled. |
+| `BREW_GH_NO_CHECK` | `1` | Set to `0` to leave only `no_check` casks to Homebrew. |
 
 ```sh
 # Limit this upgrade to two files at once and four connections per file
@@ -113,9 +132,9 @@ brew-gh fetch --cask appcleaner
 BREW_GH_VENDOR=0 brew-gh upgrade --cask
 ```
 
-These settings apply only to files prefetched by `brew-gh`. Homebrew still downloads bottles and metadata itself. The script ignores the user's aria2 configuration and netrc file. Every completed file must pass the same SHA-256 check regardless of downloader.
+These settings apply only to files prefetched by `brew-gh`. Homebrew still downloads bottles and metadata itself. The script ignores the user's aria2 configuration and netrc file. Both downloaders use the same checks.
 
-If you interrupt a download, the script stops before invoking the install or upgrade. When aria2 provides a control file, the script keeps it with the partial download in `$(brew --cache)/brew-gh/`. Rerun the command to try resuming the same URL and checksum. Resuming depends on server support.
+If you interrupt a download, the script stops before invoking the install or upgrade. For files with a fixed checksum, the script keeps aria2's control file and partial download in `$(brew --cache)/brew-gh/` when available. Rerun the command to try resuming the same URL and checksum. Resuming depends on server support. The script discards partial `no_check` files to avoid combining bytes from different versions.
 
 ### Choose a GitHub file mirror
 
@@ -129,9 +148,9 @@ BREW_GH_MIRROR=https://mirror.example.org brew-gh fetch --cask rectangle
 
 ## Coverage and failure handling
 
-- **Public files.** The script reads metadata from the official `homebrew/cask` and `homebrew/core` taps using `brew info --json=v2`. It requires a fixed SHA-256 checksum. Matching GitHub release assets, source archives, and Raw files use the configured mirror. Eligible HTTPS links to vendor files use the original URL from the package metadata.
+- **Public files.** The script reads metadata from the official `homebrew/cask` and `homebrew/core` taps using `brew info --json=v2`. Matching GitHub release assets, source archives, and Raw files with fixed SHA-256 checksums use the configured mirror. Eligible vendor files use the original HTTPS URL.
 - **Dependencies.** The script recursively checks declared cask dependencies. Homebrew downloads bottled formula dependencies through the selected mirror. Dynamically generated resources, patches, and some build dependencies may use their original sources.
-- **Handled by Homebrew.** Third-party taps, plain HTTP links, URLs with credentials or query strings, custom authentication headers, and casks without fixed checksums (`no_check`) skip prefetching. So do options such as `--HEAD`, `--all-platforms`, and `fetch --force`.
+- **Handled by Homebrew.** Third-party taps, plain HTTP links, URLs with credentials or query strings, custom authentication headers, and GitHub files without a fixed checksum skip prefetching. So do options such as `--HEAD`, `--all-platforms`, and `fetch --force`.
 - **Download failures.** If aria2 leaves a file unfinished, the script retries just that file with curl using the same vendor or mirror URL. If curl also fails, Homebrew may fetch it from the original host. When the script sets the GHCR mirror, it disables automatic fallback for bottles. Use `brew-native` or the Homebrew executable directly to bypass the script.
 - **Checksum mismatches.** The script stops and leaves existing cache entries untouched. Check the package version, download source, and Homebrew metadata before retrying.
 - **Privacy and trust.** The mirror can see the public URLs you request. Choose a service you trust. Checksums verify that files match Homebrew's metadata. You still need to trust the software publisher.
@@ -147,7 +166,7 @@ Run the checks from the cloned repository. You don't need to install the script 
 /bin/bash tests/upgrade.sh
 ```
 
-The offline tests use a temporary directory and mock `brew`, `aria2c`, and `curl`. They cover downloader selection with and without aria2, concurrency limits, interrupted downloads, per-file fallback, mixed upgrades, cache reuse, dependency deduplication, checksum mismatches, and argument forwarding. They don't install software.
+The offline tests use a temporary directory and mock `brew`, `aria2c`, and `curl`. They cover downloader selection, concurrency limits, interrupted downloads, per-file fallback, mixed upgrades, dependency deduplication, checksum mismatches, and argument forwarding. They also check `no_check` cache reuse, ETag changes, missing headers, and failed replacements. They don't install software.
 
 ## Update or uninstall
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Native Homebrew owns the install plan. Only prefill checksum-pinned downloads.
+# Native Homebrew owns the install plan. Prefill eligible files in its cache.
 set -euo pipefail
 mirror=${BREW_GH_MIRROR:-https://gh-proxy.org}
 mirror=${mirror%/}
@@ -16,7 +16,9 @@ usage() {
 
 直接使用 brew-gh 时，Formula 预编译包使用 GH-Proxy 的 GHCR 镜像。
 zsh 的 brew 别名保留已有的预编译包镜像。brew-native 可绕过本脚本。
-GitHub 文件走镜像，符合条件的官网文件使用原始 HTTPS 地址，均校验 SHA-256。
+GitHub 文件走镜像，官网文件直连。提供固定 SHA-256 的文件必须通过校验。
+默认预下载符合条件的官网 no_check Cask，检查大小和修改时间，无法验证发布者摘要。
+BREW_GH_NO_CHECK=0 可单独关闭 no_check 预下载。
 BREW_GH_VENDOR=0 可将官网文件交回 Homebrew 下载。
 预下载默认使用 aria2c，不可用时自动使用 curl。
 BREW_GH_DOWNLOADER=auto|aria2|curl，BREW_GH_CONCURRENCY=3（并发文件数），
@@ -29,17 +31,85 @@ verify_file() {
   [[ $(shasum -a 256 < "$1" | cut -d ' ' -f1) == "$2" ]]
 }
 
+# Only use the final HTTPS response. Hash the ETag so arbitrary header values
+# never become filenames, shell input or persisted URLs. Older curl versions
+# without %header support leave the download to Homebrew.
+remote_metadata() {
+  local headers status size modified type encoding etag epoch
+  headers=$(curl -q --head --silent --fail --location --proto '=https' --proto-redir '=https' \
+    --connect-timeout 5 --max-time 15 --output /dev/null \
+    --write-out '%{http_code}\n%header{content-length}\n%header{last-modified}\n%header{content-type}\n%header{content-encoding}\n%header{etag}\n.' \
+    "$1") || return "$?"
+  {
+    IFS= read -r status
+    IFS= read -r size
+    IFS= read -r modified
+    IFS= read -r type
+    IFS= read -r encoding
+    IFS= read -r etag
+  } <<<"$headers" || return 1
+  [[ $status == 200 && $size =~ ^[1-9][0-9]*$ && ( -z $encoding || $encoding == identity ) ]] || return 1
+  case $type in text/*|application/json*|application/xml*) return 1 ;; esac
+  epoch=$(LC_ALL=C date -j -u -f '%a, %d %b %Y %H:%M:%S GMT' "$modified" +%s 2>/dev/null) || return 1
+  [[ $epoch =~ ^[0-9]+$ && $(LC_ALL=C date -u -r "$epoch" '+%a, %d %b %Y %H:%M:%S GMT') == "$modified" ]] || return 1
+  printf '%s %s %s\n' "$size" "$epoch" "$(printf '%s' "$etag" | shasum -a 256 | cut -d ' ' -f1)"
+}
+
+write_receipt() {
+  local file=$1 meta=$2 receipt=$3 digest tmp
+  digest=$(shasum -a 256 < "$file" | cut -d ' ' -f1) || return 1
+  mkdir -p "${receipt%/*}" || return 1
+  tmp=$(mktemp "$receipt.XXXXXXXX") || return 1
+  printf '%s %s\n' "$meta" "$digest" > "$tmp" && mv -f "$tmp" "$receipt"
+}
+
+fresh_no_check() {
+  local file=$1 meta=$2 receipt=$3 size epoch tag previous
+  read -r size epoch tag <<<"$meta"
+  [[ $(stat -f %z "$file") == "$size" && $(stat -f %m "$file") -ge $epoch ]] || return 1
+  # Establish a local baseline for existing native downloads after applying
+  # Homebrew's size and timestamp checks.
+  if [[ ! -f $receipt ]]; then
+    write_receipt "$file" "$meta" "$receipt" || fail "$file：无法记录缓存摘要。"
+    return 0
+  fi
+  previous=$(cat "$receipt")
+  [[ ${previous% *} == "$meta" ]] || return 1
+  verify_file "$file" "${previous##* }" || fail "$file：本地缓存摘要不符，已停止。"
+}
+
+publish_no_check() {
+  local file=$1 target=$2 i=$3 size epoch tag timestamp mime
+  local meta=${metadata[i]}
+  read -r size epoch tag <<<"$meta"
+  [[ $(stat -f %z "$file") == "$size" ]] || fail "${labels[i]}：文件大小不符，未写入缓存。"
+  mime=$(file -b --mime-type "$file")
+  case $mime in
+    text/*|application/json|application/xml) fail "${labels[i]}：下载结果不是安装包，未写入缓存。" ;;
+  esac
+  [[ $(remote_metadata "${requests[i]}") == "$meta" ]] ||
+    fail "${labels[i]}：下载期间远端文件有变化或无法复核，请重试。"
+  # Homebrew compares the cached file's mtime and size with Last-Modified
+  # and Content-Length, even when the cask has no pinned digest.
+  timestamp=$(date -u -r "$epoch" '+%Y%m%d%H%M.%S')
+  TZ=UTC touch -mt "$timestamp" "$file"
+  write_receipt "$file" "$meta" "$stage/receipt"
+  mv -f "$file" "$target"
+  mv -f "$stage/receipt" "$partials/${keys[i]}.no_check"
+}
+
 # Queue uncached URLs so a single aria2 process can schedule the whole batch.
 pending=0
 cache=
 queue_file() {
-  local name=$1 url=$2 sha=$3 key existing i request origin
-  [[ $sha =~ ^[a-f0-9]{64}$ ]] || return 0
+  local name=$1 url=$2 sha=$3 key existing i request origin meta= found= status
+  [[ $sha == no_check || $sha =~ ^[a-f0-9]{64}$ ]] || return 0
   # Only plain HTTPS paths. No credentials, query strings or aria2 input directives.
   [[ $url =~ ^https://([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/[A-Za-z0-9_.~+@%/-]+$ ]] || return 0
   [[ $url != */ && $url != */../* && $url != */./* ]] || return 0
   if [[ $url =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(releases/(download/|latest/download/)|archive/)[A-Za-z0-9_.+@%/-]+$ ||
         $url =~ ^https://raw\.githubusercontent\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.+@%/-]+$ ]]; then
+    [[ $sha != no_check ]] || return 0
     [[ $mirror =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]+)?$ ]] ||
       fail 'BREW_GH_MIRROR 必须为不含凭据的 HTTPS 地址。'
     request="$mirror/$url"
@@ -62,18 +132,36 @@ queue_file() {
     [[ ${hashes[i]} == "$sha" ]] || fail "$name：同一地址存在不同的 SHA-256。"
     return 0
   done
+  if [[ $sha == no_check ]]; then
+    meta=$(remote_metadata "$url") || {
+      status=$?
+      if (( status >= 128 )); then exit "$status"; fi
+      if [[ $quiet == 0 ]]; then printf '%s：无法确认远端文件信息，交由 Homebrew 处理。\n' "$name" >&2; fi
+      return 0
+    }
+  fi
   for existing in "$cache/downloads/$key"--*; do
     [[ -f $existing && $existing != *.incomplete ]] || continue
+    if [[ $sha == no_check ]]; then
+      [[ -z $found && ! -L $existing ]] || return 0
+      found=$existing
+      continue
+    fi
     verify_file "$existing" "$sha" || fail "$name：已有缓存校验失败，未覆盖文件。"
     if [[ $quiet == 0 ]]; then printf '%s：已复用通过校验的缓存。\n' "$name" >&2; fi
     return 0
   done
+  if [[ -n $found ]] && fresh_no_check "$found" "$meta" "$cache/brew-gh/$key.no_check"; then
+    if [[ $quiet == 0 ]]; then printf '%s：已复用 no_check 缓存。\n' "$name" >&2; fi
+    return 0
+  fi
   labels[pending]=$name
   keys[pending]=$key
   hashes[pending]=$sha
   # Cache identity always follows the original URL, including for mirrored files.
   requests[pending]=$request
-  filenames[pending]=${url##*/}
+  metadata[pending]=$meta
+  targets[pending]=${found:-"$cache/downloads/$key--${url##*/}"}
   pending=$((pending + 1))
 }
 
@@ -82,6 +170,7 @@ queue_file() {
 cleanup_batch() {
   local i saved
   for ((i=0; i<pending; i++)); do
+    [[ ${hashes[i]} != no_check ]] || continue
     [[ -f $stage/$i/file.aria2 && -f $stage/$i/file ]] || continue
     saved="$partials/${keys[i]}-${hashes[i]}"
     if [[ ! -e $saved ]]; then mv "$stage/$i" "$saved" || true; fi
@@ -116,7 +205,7 @@ download_batch() (
     fi
     [[ $downloader == aria2c ]] || continue
     saved="$partials/${keys[i]}-${hashes[i]}"
-    if [[ -d $saved && ! -L $saved ]]; then mv "$saved" "$stage/$i"; fi
+    if [[ ${hashes[i]} != no_check && -d $saved && ! -L $saved ]]; then mv "$saved" "$stage/$i"; fi
     printf '%s\n  out=%s/file\n' "${requests[i]}" "$i" >> "$stage/queue"
   done
   if [[ $downloader == aria2c ]]; then
@@ -148,9 +237,13 @@ download_batch() (
         continue
       }
     fi
-    verify_file "$file" "${hashes[i]}" || fail "${labels[i]}：下载文件 SHA-256 不符，已停止。"
-    target="$cache/downloads/${keys[i]}--${filenames[i]}"
-    ln "$file" "$target" || verify_file "$target" "${hashes[i]}" || fail '无法写入缓存。'
+    target=${targets[i]}
+    if [[ ${hashes[i]} == no_check ]]; then
+      publish_no_check "$file" "$target" "$i"
+    else
+      verify_file "$file" "${hashes[i]}" || fail "${labels[i]}：下载文件 SHA-256 不符，已停止。"
+      ln "$file" "$target" || verify_file "$target" "${hashes[i]}" || fail '无法写入缓存。'
+    fi
     if [[ -f $stage/$i/file.aria2 ]]; then unlink "$stage/$i/file.aria2"; fi
   done
 )
@@ -197,6 +290,11 @@ prepare_package() {
   url=$(jq -r 'select(((.url_specs // {}) | keys - ["verified","user_agent"]) == []) |
     select(.url_specs.user_agent == null or .url_specs.user_agent == ":fake") | .url // empty' <<<"$package")
   sha=$(jq -r '.sha256 // empty' <<<"$package")
+  if [[ $sha == no_check ]]; then
+    [[ $allow_no_check != 0 && -z ${HOMEBREW_CASK_OPTS_REQUIRE_SHA:-} &&
+       ${HOMEBREW_CASK_OPTS:-} != *--require-sha* ]] || return 0
+    jq -e '.tap == "homebrew/cask" and .url_specs.user_agent == null' <<<"$package" >/dev/null || return 0
+  fi
   queue_file "$name" "$url" "$sha"
 }
 
@@ -233,6 +331,7 @@ case ${1:-} in
 esac
 
 kind=both named=0 greedy=0 quiet=0 source_build=0 deps_enabled=1 only_deps=0
+allow_no_check=${BREW_GH_NO_CHECK:-1}
 query=(outdated --json=v2)
 names=()
 if [[ $action == fetch ]]; then deps_enabled=0; fi
@@ -245,6 +344,7 @@ for arg in "$@"; do
     --greedy) greedy=1 ;;
     --greedy-latest|--greedy-auto-updates|--minimum-version=*|--min-version=*) query+=("$arg") ;;
     --quiet) quiet=1 ;;
+    --require-sha) allow_no_check=0 ;;
     --build-from-source|--build-bottle) source_build=1 ;;
     --ignore-dependencies|--skip-cask-deps) deps_enabled=0 ;;
     --only-dependencies) only_deps=1 ;;

@@ -8,8 +8,9 @@ trap 'rm -rf "$work"' EXIT
 export work PATH="$work:$PATH"
 export HOMEBREW_BOTTLE_DOMAIN=https://original.invalid
 unset HOMEBREW_ARTIFACT_DOMAIN BREW_GH_MIRROR BREW_GH_DOWNLOADER BREW_GH_CONNECTIONS BREW_GH_CONCURRENCY BREW_GH_VENDOR
+unset BREW_GH_NO_CHECK HOMEBREW_CASK_OPTS HOMEBREW_CASK_OPTS_REQUIRE_SHA
 # Start with no aria2c regardless of what the developer has installed.
-for tool in jq cat shasum cut mkdir mktemp ln mv rm unlink; do
+for tool in jq cat shasum cut mkdir mktemp ln mv rm unlink date stat touch file; do
   ln -s "$(command -v "$tool")" "$work/$tool"
 done
 export digest=$(printf payload | shasum -a 256 | cut -d ' ' -f1)
@@ -37,6 +38,8 @@ case $1 in
       insecure) url=http://example.org/app.zip ;;
       directheader) url=https://example.org/header.zip; specs='{"header":"private"}' ;;
       uncheckedvendor) url=https://example.org/latest.dmg; sha=no_check ;;
+      uncheckedagent) url=https://example.org/ua.dmg; sha=no_check; specs='{"user_agent":":fake"}' ;;
+      uncheckedother) url=https://example.org/other.dmg; sha=no_check; tap=third/party ;;
       othervendor) url=https://example.org/other.zip; tap=third/party ;;
       unknownpath) url=https://github.com/test/repo/issues/1 ;;
       unchecked) sha=no_check ;;
@@ -59,9 +62,22 @@ BREW
 cat > "$work/curl" <<'CURL'
 #!/bin/bash
 set -eu
+if [[ $2 == --head ]]; then
+  echo "HEAD ${!#}" >> "$work/log"
+  tag=${test_tag:-v1}
+  case ${test_head:-} in
+    fail) exit 22 ;;
+    cancel) exit 130 ;;
+    changed) if [[ -f $work/transfer ]]; then tag=changed; fi ;;
+  esac
+  printf '200\n%s\n%s\n%s\n\n"%s"\n.' "${test_size-7}" "${test_date-Tue, 15 Dec 2026 21:57:00 GMT}" \
+    "${test_type:-application/octet-stream}" "$tag"
+  exit 0
+fi
 while [[ $1 != --output ]]; do shift; done
 echo "curl $3" >> "$work/log"
 case "$3" in
+  */latest.dmg) printf '\000abcdef' > "$2" ;;
   */broken.dmg) exit 22 ;;
   */cancel.dmg) exit 130 ;;
   */corrupt.dmg) printf corrupt > "$2" ;;
@@ -72,6 +88,7 @@ chmod +x "$work/brew" "$work/curl"
 [[ $(command -v brew) == "$work/brew" && $(command -v curl) == "$work/curl" ]]
 run() {
   : > "$work/log"
+  rm -f "$work/transfer"
   local expected=$1 status=0
   shift
   PATH="$work" "$script" "$@" > "$work/output" 2>&1 || status=$?
@@ -177,6 +194,15 @@ while IFS= read -r url && read -r out; do
   dest="$dir/${out#out=}"
   mkdir -p "${dest%/*}"
   case $url in
+    */latest.dmg)
+      : > "$work/transfer"
+      case ${test_body:-} in
+        short) printf '\000abc' > "$dest" ;;
+        html) printf '<html/>' > "$dest" ;;
+        interrupt) printf part > "$dest"; : > "$dest.aria2"; exit 7 ;;
+        *) printf '\000abcdef' > "$dest" ;;
+      esac
+      continue ;;
     */interrupt.dmg)
       if [[ -f $dest.aria2 && $(cat "$dest") == part ]]; then
         echo resumed >> "$work/log"
@@ -199,7 +225,8 @@ done < "$input"
 exit "$status"
 ARIA
 chmod +x "$work/aria2c"
-run 0 fetch --cask signed credentials insecure directheader uncheckedvendor othervendor unknownpath
+run 0 fetch --cask signed credentials insecure directheader uncheckedagent uncheckedother unchecked othervendor unknownpath
+absent 'HEAD '
 absent 'aria2c '
 absent 'curl '
 BREW_GH_VENDOR=0 run 0 fetch direct
@@ -257,4 +284,80 @@ run 0 fetch broken
 has 'curl https://gh-proxy.org/'
 has 'fetch broken |'
 [[ -z $(find "$work/cache/brew-gh" -mindepth 1) ]]
+
+# Only public vendor casks may opt into the no_check path. Native SHA
+# requirements and explicit user preferences take precedence.
+for mode in BREW_GH_NO_CHECK=0 BREW_GH_VENDOR=0 HOMEBREW_CASK_OPTS=--require-sha HOMEBREW_CASK_OPTS_REQUIRE_SHA=1; do
+  (export "$mode"; run 0 install --cask uncheckedvendor; absent 'HEAD '; absent 'aria2c '; absent 'curl ')
+done
+run 0 upgrade --dry-run --cask uncheckedvendor
+absent 'HEAD '
+run 0 install --cask --require-sha uncheckedvendor
+absent 'HEAD '
+run 0 fetch --force --cask uncheckedvendor
+absent 'HEAD '
+for mode in test_head=fail test_size= test_size=0 test_date= test_date=invalid test_type=text/html; do
+  (export "$mode"; run 0 fetch uncheckedvendor; has 'fetch uncheckedvendor |'; absent 'aria2c '; absent 'curl ')
+done
+test_head=cancel run 130 fetch uncheckedvendor
+absent 'fetch uncheckedvendor |'
+test_body=interrupt run 130 fetch uncheckedvendor
+absent 'fetch uncheckedvendor |'
+[[ -z $(find "$work/cache/brew-gh" -mindepth 1) ]]
+
+url=https://example.org/latest.dmg
+key=$(printf %s "$url" | shasum -a 256 | cut -d ' ' -f1)
+target="$work/cache/downloads/$key--latest.dmg"
+receipt="$work/cache/brew-gh/$key.no_check"
+FAKE_REPORT='{"casks":[{"name":"uncheckedvendor"},{"name":"mixed"}]}'
+run 0 --wrap upgrade --cask --greedy
+has "queued $url"
+has 'queued https://gh-proxy.org/https://github.com/test/mixed/'
+has 'upgrade --cask --greedy |'
+[[ $(grep -c '^aria2c ' "$work/log") == 1 && $(grep -c '^HEAD ' "$work/log") == 2 ]]
+[[ $(stat -f '%z %m' "$target") == '7 1797371820' && -f $receipt ]]
+original=$(stat -f %i "$target")
+run 0 --wrap upgrade --cask --greedy
+absent 'aria2c '
+absent 'curl '
+[[ $(grep -c '^HEAD ' "$work/log") == 1 && $(stat -f %i "$target") == "$original" ]]
+
+# A new ETag at the same URL, size and timestamp must invalidate the old
+# receipt. A failed replacement must leave both original files intact.
+export test_tag=v2
+for mode in test_body=short test_body=html test_head=changed; do
+  (export "$mode"; run 1 fetch uncheckedvendor; has "queued $url"; absent 'fetch uncheckedvendor |')
+  [[ $(stat -f %i "$target") == "$original" && -f $receipt ]]
+done
+BREW_GH_DOWNLOADER=curl run 0 fetch uncheckedvendor
+has "curl $url"
+absent 'aria2c '
+run 0 fetch uncheckedvendor
+absent 'queued '
+absent 'curl '
+printf '\000broken' > "$target"
+touch -mt 203001010000.00 "$target"
+run 1 fetch uncheckedvendor
+absent 'fetch uncheckedvendor |'
+absent 'queued '
+
+# Homebrew's own cache entries may have a different basename and no receipt.
+rm "$receipt"
+native="$work/cache/downloads/$key--vendor-chosen-name.dmg"
+mv "$target" "$native"
+printf '\000abcdef' > "$native"
+touch -mt 203001010000.00 "$native"
+run 0 fetch uncheckedvendor
+absent 'queued '
+absent 'curl '
+[[ -s $receipt ]]
+touch -mt 202001010000.00 "$native"
+run 0 fetch uncheckedvendor
+has "queued $url"
+[[ $(stat -f %m "$native") == 1797371820 && ! -e $target ]]
+rm "$work/aria2c"
+test_tag=v3 run 0 fetch uncheckedvendor
+has "curl $url"
+test_tag=v3 run 0 fetch uncheckedvendor
+absent 'curl '
 echo 'upgrade tests passed'
