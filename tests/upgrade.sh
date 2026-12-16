@@ -1,5 +1,5 @@
 #!/bin/bash
-# Offline regression checks. Only the fake brew and curl below can run.
+# Offline regression checks. Only mock downloaders and Homebrew are on the test PATH.
 set -euo pipefail
 script="$(cd "$(dirname "$0")/.." && pwd)/brew-gh"
 [[ -x $script ]] || { echo "Missing executable: $script" >&2; exit 1; }
@@ -7,7 +7,11 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export work PATH="$work:$PATH"
 export HOMEBREW_BOTTLE_DOMAIN=https://original.invalid
-unset HOMEBREW_ARTIFACT_DOMAIN BREW_GH_MIRROR
+unset HOMEBREW_ARTIFACT_DOMAIN BREW_GH_MIRROR BREW_GH_DOWNLOADER BREW_GH_CONNECTIONS BREW_GH_CONCURRENCY
+# Start with no aria2c regardless of what the developer has installed.
+for tool in jq cat shasum cut mkdir mktemp ln mv rm unlink; do
+  ln -s "$(command -v "$tool")" "$work/$tool"
+done
 export digest=$(printf payload | shasum -a 256 | cut -d ' ' -f1)
 cat > "$work/brew" <<'BREW'
 #!/bin/bash
@@ -59,7 +63,7 @@ run() {
   : > "$work/log"
   local expected=$1 status=0
   shift
-  "$script" "$@" > "$work/output" 2>&1 || status=$?
+  PATH="$work" "$script" "$@" > "$work/output" 2>&1 || status=$?
   if [[ $status != "$expected" ]]; then
     cat "$work/output" "$work/log"; echo "unexpected status $status for $*"; exit 1
   fi
@@ -143,4 +147,79 @@ FAKE_REPORT='{"casks":[{"name":"app"}]}'
 run 1 upgrade
 absent 'upgrade |'
 absent 'curl '
+
+cat > "$work/aria2c" <<'ARIA'
+#!/bin/bash
+set -eu
+echo "aria2c $*" >> "$work/log"
+for option in "$@"; do
+  case $option in
+    --dir=*) dir=${option#*=} ;;
+    --input-file=*) input=${option#*=} ;;
+  esac
+done
+status=0
+while IFS= read -r url && read -r out; do
+  echo "queued $url" >> "$work/log"
+  dest="$dir/${out#out=}"
+  mkdir -p "${dest%/*}"
+  case $url in
+    */interrupt.dmg)
+      if [[ -f $dest.aria2 && $(cat "$dest") == part ]]; then
+        echo resumed >> "$work/log"
+        unlink "$dest.aria2"
+      else
+        printf part > "$dest"
+        : > "$dest.aria2"
+        exit 7
+      fi ;;
+    */partial.dmg)
+      printf part > "$dest"
+      : > "$dest.aria2"
+      status=2
+      continue ;;
+    */corrupt.dmg) printf damaged > "$dest"; continue ;;
+    */broken.dmg) status=3; continue ;;
+  esac
+  printf payload > "$dest"
+done < "$input"
+exit "$status"
+ARIA
+chmod +x "$work/aria2c"
+FAKE_REPORT='{"casks":[{"name":"alpha"},{"name":"beta"},{"name":"partial"}]}'
+run 0 --wrap upgrade --cask
+has 'aria2c --no-conf --no-netrc'
+has '--max-concurrent-downloads=3 --max-connection-per-server=4 --split=4'
+has '--continue=true'
+has 'queued https://gh-proxy.org/https://github.com/test/alpha/releases/download/v1/alpha.dmg'
+has 'curl https://gh-proxy.org/https://github.com/test/partial/releases/download/v1/partial.dmg'
+[[ $(grep -c '^aria2c ' "$work/log") == 1 && $(grep -c '^queued ' "$work/log") == 3 ]]
+[[ $(grep -c '^curl ' "$work/log") == 1 ]]
+run 0 --wrap upgrade --cask
+absent 'aria2c '
+absent 'curl '
+BREW_GH_CONNECTIONS=8 BREW_GH_CONCURRENCY=2 run 0 fetch --quiet gamma gamma
+has '--max-concurrent-downloads=2 --max-connection-per-server=8 --split=8'
+has '--quiet=true'
+[[ $(grep -c '^queued ' "$work/log") == 1 ]]
+BREW_GH_DOWNLOADER=curl run 0 fetch forcecurl
+has 'curl https://gh-proxy.org/'
+absent 'aria2c '
+BREW_GH_CONNECTIONS=17 run 1 fetch badoptions
+absent 'aria2c '
+BREW_GH_CONCURRENCY=0 run 1 fetch badoptions
+absent 'aria2c '
+run 130 fetch interrupt
+absent 'curl '
+absent 'fetch interrupt |'
+run 0 fetch interrupt
+has resumed
+has 'fetch interrupt |'
+run 1 fetch corrupt
+absent 'curl '
+absent 'fetch corrupt |'
+run 0 fetch broken
+has 'curl https://gh-proxy.org/'
+has 'fetch broken |'
+[[ -z $(find "$work/cache/brew-gh" -mindepth 1) ]]
 echo 'upgrade tests passed'

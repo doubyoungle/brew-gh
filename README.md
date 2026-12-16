@@ -16,6 +16,8 @@ The script checks each file against the SHA-256 checksum supplied by Homebrew be
 
 On macOS, you'll need Bash, Homebrew, Git, `jq`, `curl`, and `shasum`. If you're missing `jq`, run `brew install jq` first.
 
+For parallel downloads, install [aria2](https://aria2.github.io/) with `brew install aria2`. **brew-gh uses `aria2c` automatically when available and falls back to `curl` when it's missing.** No alias changes are needed.
+
 ```sh
 git clone https://github.com/doubyoungle/brew-gh.git
 cd brew-gh
@@ -58,7 +60,17 @@ In `--wrap` mode, the script checks the current environment for `HOMEBREW_BOTTLE
 
 These aliases apply only to interactive zsh sessions that load them. Scripts and GUI apps that invoke Homebrew directly keep their usual behavior.
 
-## Common commands
+## Everyday use
+
+If you've set up the zsh aliases, use `brew` as usual to keep your existing bottle mirror. These commands also work with `brew-gh` in place of `brew` if you want the GHCR mirror described above.
+
+```sh
+brew upgrade --dry-run
+brew upgrade --cask --greedy
+brew install --cask rectangle
+```
+
+### Using the script directly
 
 ```sh
 # Preview upgrades without prefetching files through brew-gh
@@ -78,6 +90,28 @@ brew-gh fetch --cask rectangle
 
 With `--greedy`, Homebrew also checks casks that update themselves or use the version `latest`. The script skips pinned packages in the upgrade list. If you've disabled Homebrew's automatic updates, run `brew update` first to refresh the index. Other subcommands, including `update`, `search`, and `info`, pass through unchanged.
 
+## Parallel downloads
+
+For eligible GitHub files, the script queues uncached URLs in one aria2 batch. By default, it downloads **up to 3 files at once with up to 4 connections per file**. Small files and servers without byte-range support may use fewer connections. The downloader name appears next to the mirror URL unless you pass `--quiet`.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `BREW_GH_DOWNLOADER` | `auto` | `auto` and `aria2` prefer `aria2c` on `PATH`. Use `curl` to force sequential downloads. |
+| `BREW_GH_CONCURRENCY` | `3` | Maximum simultaneous files in aria2, from 1 to 16 |
+| `BREW_GH_CONNECTIONS` | `4` | Maximum connections per file in aria2, from 1 to 16 |
+
+```sh
+# Limit this upgrade to two files at once and four connections per file
+BREW_GH_CONCURRENCY=2 BREW_GH_CONNECTIONS=4 brew-gh upgrade --cask
+
+# Use curl for one command
+BREW_GH_DOWNLOADER=curl brew-gh fetch --cask rectangle
+```
+
+These settings apply only to files prefetched by `brew-gh`. Homebrew still downloads bottles and metadata itself. The script ignores the user's aria2 configuration and netrc file. Every completed file must pass the same SHA-256 check regardless of downloader.
+
+If you interrupt a download, the script stops before invoking the install or upgrade. When aria2 provides a control file, the script keeps it with the partial download in `$(brew --cache)/brew-gh/`. Rerun the command to try resuming the same URL and checksum. Resuming depends on server support.
+
 ### Choose a GitHub file mirror
 
 The default prefix is `https://gh-proxy.org`. A custom mirror must accept the full original HTTPS URL appended to its prefix after a slash. Replace the example host with a service you trust.
@@ -93,7 +127,7 @@ BREW_GH_MIRROR=https://mirror.example.org brew-gh fetch --cask rectangle
 - **Public files.** The script reads metadata from the official `homebrew/cask` and `homebrew/core` taps using `brew info --json=v2`. It prefetches matching GitHub release assets, source archives, and files on `raw.githubusercontent.com` only when Homebrew provides a fixed SHA-256 checksum.
 - **Dependencies.** The script recursively checks declared cask dependencies. Homebrew downloads bottled formula dependencies through the selected mirror. Dynamically generated resources, patches, and some build dependencies may use their original sources.
 - **Direct downloads.** Homebrew handles third-party taps, vendor sites, URLs with query strings, files requiring custom authentication headers, and casks without fixed checksums. Options such as `--HEAD`, `--all-platforms`, and `fetch --force` skip prefetching.
-- **Mirror failures.** If a file download fails, the script warns you and lets Homebrew retry, potentially from the original host. When the script sets the GHCR mirror, it disables automatic fallback for bottles. Use `brew-native` or the Homebrew executable directly to bypass the script.
+- **Mirror failures.** If aria2 leaves a file unfinished, the script retries just that file with curl through the same mirror. If curl also fails, Homebrew may fetch it from the original host. When the script sets the GHCR mirror, it disables automatic fallback for bottles. Use `brew-native` or the Homebrew executable directly to bypass the script.
 - **Checksum mismatches.** The script stops and leaves existing cache entries untouched. Check the package version, download source, and Homebrew metadata before retrying.
 - **Privacy and trust.** The mirror can see the public URLs you request. Choose a service you trust. Checksums verify that files match Homebrew's metadata. You still need to trust the software publisher.
 
@@ -108,7 +142,7 @@ Run the checks from the cloned repository. You don't need to install the script 
 /bin/bash tests/upgrade.sh
 ```
 
-The offline tests use a temporary directory and mock `brew` and `curl` commands. They cover mixed upgrades, cache reuse, dependency deduplication, mirror failures, checksum mismatches, and argument forwarding. They don't install software.
+The offline tests use a temporary directory and mock `brew`, `aria2c`, and `curl`. They cover downloader selection with and without aria2, concurrency limits, interrupted downloads, per-file fallback, mixed upgrades, cache reuse, dependency deduplication, checksum mismatches, and argument forwarding. They don't install software.
 
 ## Update or uninstall
 

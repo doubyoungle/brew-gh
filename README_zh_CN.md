@@ -16,6 +16,8 @@
 
 面向 macOS 和 Bash，依赖 Homebrew、Git、`jq`、`curl` 和 `shasum`。使用前先确认这些命令在当前终端可用。如果缺少 `jq`，可先执行 `brew install jq`。
 
+如需并行下载，可执行 `brew install aria2` 安装 [aria2](https://aria2.github.io/)。**脚本默认优先调用 `aria2c`，找不到时自动使用 `curl`。** 已有的 zsh 别名无需修改。
+
 ```sh
 git clone https://github.com/doubyoungle/brew-gh.git
 cd brew-gh
@@ -60,6 +62,16 @@ fi
 
 ## 常用命令
 
+如果已经配置了 zsh 别名，日常继续用 `brew` 即可保留已有的预编译包镜像。想使用上表中的 GHCR 镜像时，可以将命令中的 `brew` 换成 `brew-gh`。
+
+```sh
+brew upgrade --dry-run
+brew upgrade --cask --greedy
+brew install --cask rectangle
+```
+
+### 直接调用脚本
+
 ```sh
 # 只预览升级计划，不通过脚本预下载
 brew-gh upgrade --dry-run
@@ -78,6 +90,28 @@ brew-gh fetch --cask rectangle
 
 `--greedy` 会让 Homebrew 也检查标记为自动更新或版本为 `latest` 的应用。脚本会跳过升级清单中已锁定的软件。若关闭了 Homebrew 自动更新，可先执行 `brew update` 刷新索引。像 `update`、`search`、`info` 这样的其他子命令会原样转发。
 
+## 并行下载
+
+脚本将符合条件且尚未缓存的 GitHub 文件放入同一个 aria2 下载队列，默认**最多同时下载 3 个文件，每个文件最多使用 4 条连接**。文件较小或服务器不支持分段请求时，实际连接数可能更少。除非使用 `--quiet`，下载时镜像地址旁会显示所选下载器。
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `BREW_GH_DOWNLOADER` | `auto` | `auto` 和 `aria2` 都优先使用 `PATH` 中的 `aria2c`。设为 `curl` 可强制使用 curl 逐个下载。 |
+| `BREW_GH_CONCURRENCY` | `3` | aria2 同时下载的文件数上限，范围 1–16 |
+| `BREW_GH_CONNECTIONS` | `4` | aria2 单个文件的连接数上限，范围 1–16 |
+
+```sh
+# 本次升级最多同时下载两个文件，每个文件最多使用四条连接
+BREW_GH_CONCURRENCY=2 BREW_GH_CONNECTIONS=4 brew-gh upgrade --cask
+
+# 仅本次下载使用 curl
+BREW_GH_DOWNLOADER=curl brew-gh fetch --cask rectangle
+```
+
+这些设置只影响 `brew-gh` 预下载的文件。预编译包和元数据仍由 Homebrew 下载。脚本调用 aria2 时会忽略个人配置文件和 netrc 凭据文件。无论使用哪个下载器，文件都必须通过同样的 SHA-256 校验。
+
+如果在下载期间按 Ctrl+C，脚本会停止，不再执行后续安装或升级。若 aria2 生成了记录下载进度的控制文件，脚本会将它和未完成的文件保存在 `$(brew --cache)/brew-gh/`。重新运行命令时，若下载地址和校验值相同，脚本会尝试断点续传。能否续传取决于服务器支持。
+
 ### 更换 GitHub 文件镜像
 
 默认前缀为 `https://gh-proxy.org`。自定义服务需要接受「镜像前缀 + 斜杠 + 完整 HTTPS 原始地址」这种链接格式。将示例域名替换为你信任的服务。
@@ -93,7 +127,7 @@ BREW_GH_MIRROR=https://mirror.example.org brew-gh fetch --cask rectangle
 - **公开文件**。脚本根据 `brew info --json=v2` 读取官方 `homebrew/cask` 和 `homebrew/core` 的元数据，匹配 GitHub Releases、源码归档及 `raw.githubusercontent.com` 文件。只有具备固定 SHA-256 的匹配文件才会预下载。
 - **依赖**。支持递归检查清单中声明的 Cask 依赖。Formula 的预编译依赖由 Homebrew 按选定镜像下载。动态生成的资源、额外补丁和所有构建依赖不保证覆盖。
 - **透传**。第三方 Tap、厂商站点、带查询参数或需自定义认证头的文件，以及缺少固定校验值的 Cask 都交给 Homebrew。部分参数（如 `--HEAD`、`--all-platforms` 和 `fetch --force`）会跳过脚本的预下载流程。
-- **镜像不可用**。普通文件下载失败时，脚本会提示并交给 Homebrew 处理，可能访问原站。脚本主动设置 GHCR 镜像时会禁止自动回退。需要使用原有线路时可执行 `brew-native`，或直接调用 Homebrew 的可执行文件。
+- **镜像不可用**。aria2 未完成的文件会单独通过 curl 重试同一镜像。若 curl 也失败，则交给 Homebrew 处理，可能访问原站。脚本主动设置 GHCR 镜像时会禁止自动回退。需要使用原有线路时可执行 `brew-native`，或直接调用 Homebrew 的可执行文件。
 - **校验失败**。脚本会终止当前操作，不会覆盖校验失败的已有缓存。请先核对软件版本、下载来源和 Homebrew 元数据。
 - **信任边界**。镜像服务可以看到所请求的公开 URL。请选用可信服务。文件校验依赖 Homebrew 元数据，无法替代对软件发布者的信任。
 
@@ -108,7 +142,7 @@ BREW_GH_MIRROR=https://mirror.example.org brew-gh fetch --cask rectangle
 /bin/bash tests/upgrade.sh
 ```
 
-测试使用临时目录和模拟的 `brew`、`curl`，覆盖混合升级、缓存复用、依赖去重、镜像故障、校验失败和参数转发。不会联网或实际安装软件。
+离线测试使用临时目录和模拟的 `brew`、`aria2c`、`curl`，覆盖有无 aria2 时的下载器选择、并发限制、中断续传、单文件回退、混合升级、缓存复用、依赖去重、校验失败和参数转发。不会联网或实际安装软件。
 
 ## 更新与卸载
 

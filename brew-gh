@@ -17,6 +17,9 @@ usage() {
 直接使用 brew-gh 时，Formula 预编译包使用 GH-Proxy 的 GHCR 镜像。
 zsh 的 brew 别名保留已有的预编译包镜像。brew-native 可绕过本脚本。
 公开的 GitHub Release、归档和 Raw 文件按 SHA-256 校验后写入缓存。
+预下载默认使用 aria2c，不可用时自动使用 curl。
+BREW_GH_DOWNLOADER=auto|aria2|curl，BREW_GH_CONCURRENCY=3（并发文件数），
+BREW_GH_CONNECTIONS=4（单文件连接数）。两个并发设置仅用于 aria2，范围 1–16。
 BREW_GH_MIRROR 可设置 GitHub 文件镜像的 HTTPS 前缀。其他命令原样转发。
 HELP
 }
@@ -25,9 +28,11 @@ verify_file() {
   [[ $(shasum -a 256 < "$1" | cut -d ' ' -f1) == "$2" ]]
 }
 
-# One subshell per file keeps cleanup local even on interruption.
-cache_file() (
-  local name=$1 url=$2 sha=$3 cache key target existing tmp code
+# Queue uncached URLs so a single aria2 process can schedule the whole batch.
+pending=0
+cache=
+queue_file() {
+  local name=$1 url=$2 sha=$3 key existing i
   [[ $sha =~ ^[a-f0-9]{64}$ ]] || return 0
   # Only public, uncredentialed URLs. Do not pass signed queries or custom headers.
   [[ $url =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(releases/(download/|latest/download/)|archive/)[A-Za-z0-9_.+@%/-]+$ ||
@@ -35,35 +40,105 @@ cache_file() (
   [[ $url != */ && $url != */../* && $url != */./* ]] || return 0
   [[ $mirror =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]+)?$ ]] ||
     fail 'BREW_GH_MIRROR 必须为不含凭据的 HTTPS 地址。'
-  cache=$(brew --cache)
-  [[ $cache == /* ]] || fail '无法获取 Homebrew 缓存目录。'
-  cache=$cache/downloads
-  mkdir -p "$cache"
+  if [[ -z $cache ]]; then
+    cache=$(brew --cache)
+    [[ $cache == /* ]] || fail '无法获取 Homebrew 缓存目录。'
+    mkdir -p "$cache/downloads"
+  fi
   key=$(printf '%s' "$url" | shasum -a 256 | cut -d ' ' -f1)
-  target="$cache/$key--${url##*/}"
-  for existing in "$cache/$key"--*; do
+  for ((i=0; i<pending; i++)); do
+    [[ ${keys[i]} == "$key" ]] || continue
+    [[ ${hashes[i]} == "$sha" ]] || fail "$name：同一地址存在不同的 SHA-256。"
+    return 0
+  done
+  for existing in "$cache/downloads/$key"--*; do
     [[ -f $existing && $existing != *.incomplete ]] || continue
     verify_file "$existing" "$sha" || fail "$name：已有缓存校验失败，未覆盖文件。"
     if [[ $quiet == 0 ]]; then printf '%s：已复用通过校验的缓存。\n' "$name" >&2; fi
     return 0
   done
-  tmp=$(mktemp "$cache/.brew-gh.XXXXXXXX")
-  trap 'unlink "$tmp"' EXIT
-  local progress=--progress-bar
-  if [[ $quiet == 1 ]]; then
-    progress=--silent
-  else
-    printf 'brew-gh: %s → %s\n' "$name" "$mirror" >&2
+  labels[pending]=$name
+  keys[pending]=$key
+  hashes[pending]=$sha
+  urls[pending]=$url
+  pending=$((pending + 1))
+}
+
+# Keep resumable pairs outside Homebrew's downloads directory. Each invocation
+# owns its staging directory, even if two shells request the same URL.
+cleanup_batch() {
+  local i saved
+  for ((i=0; i<pending; i++)); do
+    [[ -f $stage/$i/file.aria2 && -f $stage/$i/file ]] || continue
+    saved="$partials/${keys[i]}-${hashes[i]}"
+    if [[ ! -e $saved ]]; then mv "$stage/$i" "$saved" || true; fi
+  done
+  rm -rf -- "$stage"
+}
+
+download_batch() (
+  local downloader=${BREW_GH_DOWNLOADER:-auto} jobs=${BREW_GH_CONCURRENCY:-3}
+  local connections=${BREW_GH_CONNECTIONS:-4} progress=--progress-bar
+  local i code saved file target stage partials="$cache/brew-gh"
+  case $downloader in
+    auto|aria2|aria2c)
+      if command -v aria2c >/dev/null 2>&1; then downloader=aria2c; else downloader=curl; fi ;;
+    curl) ;;
+    *) fail 'BREW_GH_DOWNLOADER 应为 auto、aria2 或 curl。' ;;
+  esac
+  if [[ $downloader == aria2c ]]; then
+    [[ $jobs =~ ^([1-9]|1[0-6])$ ]] || fail 'BREW_GH_CONCURRENCY 应为 1–16 的整数。'
+    [[ $connections =~ ^([1-9]|1[0-6])$ ]] || fail 'BREW_GH_CONNECTIONS 应为 1–16 的整数。'
   fi
-  curl -q --fail --location --proto '=https' --proto-redir '=https' \
-      --connect-timeout 15 --retry 2 "$progress" --show-error --output "$tmp" "$mirror/$url" || {
-    code=$?
+  mkdir -p "$partials"
+  stage=$(mktemp -d "$partials/batch.XXXXXXXX")
+  trap cleanup_batch EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [[ $quiet == 1 ]]; then progress=--silent; fi
+  for ((i=0; i<pending; i++)); do
+    if [[ $quiet == 0 ]]; then
+      printf 'brew-gh: %s → %s (%s)\n' "${labels[i]}" "$mirror" "$downloader" >&2
+    fi
+    [[ $downloader == aria2c ]] || continue
+    saved="$partials/${keys[i]}-${hashes[i]}"
+    if [[ -d $saved && ! -L $saved ]]; then mv "$saved" "$stage/$i"; fi
+    printf '%s/%s\n  out=%s/file\n' "$mirror" "${urls[i]}" "$i" >> "$stage/queue"
+  done
+  if [[ $downloader == aria2c ]]; then
+    local -a display=(--stderr=true --console-log-level=warn --summary-interval=0 --download-result=hide)
+    if [[ $quiet == 1 ]]; then display=(--quiet=true); fi
+    code=0
+    aria2c --no-conf --no-netrc --check-certificate=true --follow-torrent=false --follow-metalink=false \
+      --max-concurrent-downloads="$jobs" --max-connection-per-server="$connections" --split="$connections" \
+      --min-split-size=1M --file-allocation=none --auto-file-renaming=false --continue=true \
+      --connect-timeout=15 --max-tries=3 --retry-wait=1 "${display[@]}" \
+      --dir="$stage" --input-file="$stage/queue" || code=$?
+    # aria2 uses 7 for interrupted queues. Never turn a cancellation into an install.
+    if (( code == 7 )); then exit 130; fi
     if (( code >= 128 )); then exit "$code"; fi
-    printf 'brew-gh: %s 镜像下载失败，交由 Homebrew 处理。\n' "$name" >&2
-    return 0
-  }
-  verify_file "$tmp" "$sha" || fail "$name：镜像文件 SHA-256 不符，已停止。"
-  ln "$tmp" "$target"
+  fi
+  # aria2 returns one status for all transfers. Check each result separately.
+  for ((i=0; i<pending; i++)); do
+    file="$stage/$i/file"
+    if [[ ! -f $file || -f $file.aria2 ]]; then
+      if [[ $downloader == aria2c ]]; then
+        printf 'brew-gh: %s 的 aria2 下载未完成，改用 curl。\n' "${labels[i]}" >&2
+      fi
+      file="$stage/curl-$i"
+      curl -q --fail --location --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --retry 2 "$progress" --show-error --output "$file" "$mirror/${urls[i]}" || {
+        code=$?
+        if (( code >= 128 )); then exit "$code"; fi
+        printf 'brew-gh: %s 镜像下载失败，交由 Homebrew 处理。\n' "${labels[i]}" >&2
+        continue
+      }
+    fi
+    verify_file "$file" "${hashes[i]}" || fail "${labels[i]}：镜像文件 SHA-256 不符，已停止。"
+    target="$cache/downloads/${keys[i]}--${urls[i]##*/}"
+    ln "$file" "$target" || verify_file "$target" "${hashes[i]}" || fail '无法写入缓存。'
+    if [[ -f $stage/$i/file.aria2 ]]; then unlink "$stage/$i/file.aria2"; fi
+  done
 )
 
 # Visit declared Cask dependencies once. Native bottle routing also covers Formula dependencies.
@@ -107,7 +182,7 @@ prepare_package() {
   fi
   url=$(jq -r 'select(((.url_specs // {}) | keys - ["verified","user_agent"]) == []) | .url // empty' <<<"$package")
   sha=$(jq -r '.sha256 // empty' <<<"$package")
-  cache_file "$name" "$url" "$sha"
+  queue_file "$name" "$url" "$sha"
 }
 
 prepare_upgrades() {
@@ -184,4 +259,5 @@ if [[ $action == upgrade ]]; then
 elif [[ $named == 1 ]]; then
   for name in "${names[@]}"; do prepare_package "$name" "$kind" root; done
 fi
+if (( pending > 0 )); then download_batch; fi
 exec brew "$action" "$@"
