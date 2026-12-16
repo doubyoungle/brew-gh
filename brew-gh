@@ -16,7 +16,8 @@ usage() {
 
 直接使用 brew-gh 时，Formula 预编译包使用 GH-Proxy 的 GHCR 镜像。
 zsh 的 brew 别名保留已有的预编译包镜像。brew-native 可绕过本脚本。
-公开的 GitHub Release、归档和 Raw 文件按 SHA-256 校验后写入缓存。
+GitHub 文件走镜像，符合条件的官网文件使用原始 HTTPS 地址，均校验 SHA-256。
+BREW_GH_VENDOR=0 可将官网文件交回 Homebrew 下载。
 预下载默认使用 aria2c，不可用时自动使用 curl。
 BREW_GH_DOWNLOADER=auto|aria2|curl，BREW_GH_CONCURRENCY=3（并发文件数），
 BREW_GH_CONNECTIONS=4（单文件连接数）。两个并发设置仅用于 aria2，范围 1–16。
@@ -32,14 +33,24 @@ verify_file() {
 pending=0
 cache=
 queue_file() {
-  local name=$1 url=$2 sha=$3 key existing i
+  local name=$1 url=$2 sha=$3 key existing i request origin
   [[ $sha =~ ^[a-f0-9]{64}$ ]] || return 0
-  # Only public, uncredentialed URLs. Do not pass signed queries or custom headers.
-  [[ $url =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(releases/(download/|latest/download/)|archive/)[A-Za-z0-9_.+@%/-]+$ ||
-     $url =~ ^https://raw\.githubusercontent\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.+@%/-]+$ ]] || return 0
+  # Only plain HTTPS paths. No credentials, query strings or aria2 input directives.
+  [[ $url =~ ^https://([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/[A-Za-z0-9_.~+@%/-]+$ ]] || return 0
   [[ $url != */ && $url != */../* && $url != */./* ]] || return 0
-  [[ $mirror =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]+)?$ ]] ||
-    fail 'BREW_GH_MIRROR 必须为不含凭据的 HTTPS 地址。'
+  if [[ $url =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(releases/(download/|latest/download/)|archive/)[A-Za-z0-9_.+@%/-]+$ ||
+        $url =~ ^https://raw\.githubusercontent\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.+@%/-]+$ ]]; then
+    [[ $mirror =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]+)?$ ]] ||
+      fail 'BREW_GH_MIRROR 必须为不含凭据的 HTTPS 地址。'
+    request="$mirror/$url"
+  else
+    [[ ${BREW_GH_VENDOR:-1} != 0 ]] || return 0
+    origin=${url#https://}
+    case ${origin%%/*} in
+      github.com|*.github.com|githubusercontent.com|*.githubusercontent.com|ghcr.io) return 0 ;;
+    esac
+    request=$url
+  fi
   if [[ -z $cache ]]; then
     cache=$(brew --cache)
     [[ $cache == /* ]] || fail '无法获取 Homebrew 缓存目录。'
@@ -60,7 +71,9 @@ queue_file() {
   labels[pending]=$name
   keys[pending]=$key
   hashes[pending]=$sha
-  urls[pending]=$url
+  # Cache identity always follows the original URL, including for mirrored files.
+  requests[pending]=$request
+  filenames[pending]=${url##*/}
   pending=$((pending + 1))
 }
 
@@ -79,7 +92,7 @@ cleanup_batch() {
 download_batch() (
   local downloader=${BREW_GH_DOWNLOADER:-auto} jobs=${BREW_GH_CONCURRENCY:-3}
   local connections=${BREW_GH_CONNECTIONS:-4} progress=--progress-bar
-  local i code saved file target stage partials="$cache/brew-gh"
+  local i code saved file target stage host partials="$cache/brew-gh"
   case $downloader in
     auto|aria2|aria2c)
       if command -v aria2c >/dev/null 2>&1; then downloader=aria2c; else downloader=curl; fi ;;
@@ -98,12 +111,13 @@ download_batch() (
   if [[ $quiet == 1 ]]; then progress=--silent; fi
   for ((i=0; i<pending; i++)); do
     if [[ $quiet == 0 ]]; then
-      printf 'brew-gh: %s → %s (%s)\n' "${labels[i]}" "$mirror" "$downloader" >&2
+      host=${requests[i]#https://}
+      printf 'brew-gh: %s → https://%s (%s)\n' "${labels[i]}" "${host%%/*}" "$downloader" >&2
     fi
     [[ $downloader == aria2c ]] || continue
     saved="$partials/${keys[i]}-${hashes[i]}"
     if [[ -d $saved && ! -L $saved ]]; then mv "$saved" "$stage/$i"; fi
-    printf '%s/%s\n  out=%s/file\n' "$mirror" "${urls[i]}" "$i" >> "$stage/queue"
+    printf '%s\n  out=%s/file\n' "${requests[i]}" "$i" >> "$stage/queue"
   done
   if [[ $downloader == aria2c ]]; then
     local -a display=(--stderr=true --console-log-level=warn --summary-interval=0 --download-result=hide)
@@ -127,15 +141,15 @@ download_batch() (
       fi
       file="$stage/curl-$i"
       curl -q --fail --location --proto '=https' --proto-redir '=https' \
-        --connect-timeout 15 --retry 2 "$progress" --show-error --output "$file" "$mirror/${urls[i]}" || {
+        --connect-timeout 15 --retry 2 "$progress" --show-error --output "$file" "${requests[i]}" || {
         code=$?
         if (( code >= 128 )); then exit "$code"; fi
-        printf 'brew-gh: %s 镜像下载失败，交由 Homebrew 处理。\n' "${labels[i]}" >&2
+        printf 'brew-gh: %s 预下载失败，交由 Homebrew 处理。\n' "${labels[i]}" >&2
         continue
       }
     fi
-    verify_file "$file" "${hashes[i]}" || fail "${labels[i]}：镜像文件 SHA-256 不符，已停止。"
-    target="$cache/downloads/${keys[i]}--${urls[i]##*/}"
+    verify_file "$file" "${hashes[i]}" || fail "${labels[i]}：下载文件 SHA-256 不符，已停止。"
+    target="$cache/downloads/${keys[i]}--${filenames[i]}"
     ln "$file" "$target" || verify_file "$target" "${hashes[i]}" || fail '无法写入缓存。'
     if [[ -f $stage/$i/file.aria2 ]]; then unlink "$stage/$i/file.aria2"; fi
   done
@@ -156,7 +170,7 @@ prepare_package() {
   fi
   package=$(jq -c '
     if (.formulae | length) > 0 then
-      .formulae[0] | select(.tap == "homebrew/core" and .disabled != true) |
+      .formulae[0] | select(.tap == "homebrew/core" and .disabled != true and .urls.stable.using == null) |
       {formula:true, installed:((.installed | length) > 0), outdated,
        bottles:((.bottle.stable.files | length) > 0),
        url:.urls.stable.url, sha256:.urls.stable.checksum}
@@ -180,7 +194,8 @@ prepare_package() {
   if [[ $source_build == 0 ]] && jq -e '.formula and .bottles' <<<"$package" >/dev/null; then
     return 0
   fi
-  url=$(jq -r 'select(((.url_specs // {}) | keys - ["verified","user_agent"]) == []) | .url // empty' <<<"$package")
+  url=$(jq -r 'select(((.url_specs // {}) | keys - ["verified","user_agent"]) == []) |
+    select(.url_specs.user_agent == null or .url_specs.user_agent == ":fake") | .url // empty' <<<"$package")
   sha=$(jq -r '.sha256 // empty' <<<"$package")
   queue_file "$name" "$url" "$sha"
 }

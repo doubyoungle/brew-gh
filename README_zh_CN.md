@@ -2,13 +2,13 @@
 
 # brew-gh
 
-用 GH-Proxy 加速 Homebrew 从 GitHub 下载应用和源码。
+用 aria2 并行下载 Homebrew 软件包，GitHub 文件走 GH-Proxy，官网文件使用厂商原始地址。
 
 [English](README.md) · **简体中文**
 
 </div>
 
-即使已经配置 Homebrew 镜像，从 GitHub Releases 下载 Mac 应用仍可能很慢。`brew-gh` 可以在安装、重装、批量升级和单独下载时加速这些文件。
+即使已经配置 Homebrew 镜像，下载 Mac 应用仍可能很慢。安装、重装、升级和单独下载时，`brew-gh` 会把符合条件的 GitHub 和官网文件放入同一队列。官网链接直接请求厂商或其 CDN，不添加 GH-Proxy 前缀。
 
 `brew-gh` 会先对照 Homebrew 提供的 SHA-256 校验下载文件，再写入 Homebrew 缓存。安装、依赖解析和升级仍由 Homebrew 执行。脚本不修改 Homebrew 源码、配方或 Cask 清单。
 
@@ -92,13 +92,14 @@ brew-gh fetch --cask rectangle
 
 ## 并行下载
 
-脚本将符合条件且尚未缓存的 GitHub 文件放入同一个 aria2 下载队列，默认**最多同时下载 3 个文件，每个文件最多使用 4 条连接**。文件较小或服务器不支持分段请求时，实际连接数可能更少。除非使用 `--quiet`，下载时镜像地址旁会显示所选下载器。
+脚本将符合条件的 GitHub 和官网文件放入同一个 aria2 下载队列，跳过已有有效缓存的文件。默认**最多同时下载 3 个文件，每个文件最多使用 4 条连接**。文件较小或服务器不支持分段请求时，实际连接数可能更少。除非使用 `--quiet`，下载时目标域名旁会显示所选下载器。
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `BREW_GH_DOWNLOADER` | `auto` | `auto` 和 `aria2` 都优先使用 `PATH` 中的 `aria2c`。设为 `curl` 可强制使用 curl 逐个下载。 |
 | `BREW_GH_CONCURRENCY` | `3` | aria2 同时下载的文件数上限，范围 1–16 |
 | `BREW_GH_CONNECTIONS` | `4` | aria2 单个文件的连接数上限，范围 1–16 |
+| `BREW_GH_VENDOR` | `1` | 设为 `0` 可将官网文件交回 Homebrew 下载，保留 GitHub 加速。 |
 
 ```sh
 # 本次升级最多同时下载两个文件，每个文件最多使用四条连接
@@ -106,6 +107,10 @@ BREW_GH_CONCURRENCY=2 BREW_GH_CONNECTIONS=4 brew-gh upgrade --cask
 
 # 仅本次下载使用 curl
 BREW_GH_DOWNLOADER=curl brew-gh fetch --cask rectangle
+
+# 用 aria2 从官网下载，或仅在本次升级中将官网文件交回 Homebrew
+brew-gh fetch --cask appcleaner
+BREW_GH_VENDOR=0 brew-gh upgrade --cask
 ```
 
 这些设置只影响 `brew-gh` 预下载的文件。预编译包和元数据仍由 Homebrew 下载。脚本调用 aria2 时会忽略个人配置文件和 netrc 凭据文件。无论使用哪个下载器，文件都必须通过同样的 SHA-256 校验。
@@ -124,10 +129,10 @@ BREW_GH_MIRROR=https://mirror.example.org brew-gh fetch --cask rectangle
 
 ## 下载范围与失败处理
 
-- **公开文件**。脚本根据 `brew info --json=v2` 读取官方 `homebrew/cask` 和 `homebrew/core` 的元数据，匹配 GitHub Releases、源码归档及 `raw.githubusercontent.com` 文件。只有具备固定 SHA-256 的匹配文件才会预下载。
+- **公开文件**。脚本通过 `brew info --json=v2` 读取官方 `homebrew/cask` 和 `homebrew/core` 的元数据，只预下载具有固定 SHA-256 的文件。匹配的 GitHub Releases、源码归档和 Raw 文件使用镜像，符合条件的官网 HTTPS 文件使用配方中的原始地址。
 - **依赖**。支持递归检查清单中声明的 Cask 依赖。Formula 的预编译依赖由 Homebrew 按选定镜像下载。动态生成的资源、额外补丁和所有构建依赖不保证覆盖。
-- **透传**。第三方 Tap、厂商站点、带查询参数或需自定义认证头的文件，以及缺少固定校验值的 Cask 都交给 Homebrew。部分参数（如 `--HEAD`、`--all-platforms` 和 `fetch --force`）会跳过脚本的预下载流程。
-- **镜像不可用**。aria2 未完成的文件会单独通过 curl 重试同一镜像。若 curl 也失败，则交给 Homebrew 处理，可能访问原站。脚本主动设置 GHCR 镜像时会禁止自动回退。需要使用原有线路时可执行 `brew-native`，或直接调用 Homebrew 的可执行文件。
+- **透传**。第三方 Tap、明文 HTTP 链接、带凭据或查询参数的地址、需要自定义认证头的文件，以及缺少固定校验值（`no_check`）的 Cask 交给 Homebrew。部分参数（如 `--HEAD`、`--all-platforms` 和 `fetch --force`）会跳过脚本的预下载流程。
+- **下载失败**。aria2 未完成的文件会单独通过 curl 重试同一官网或镜像地址。若 curl 也失败，则交给 Homebrew 处理，可能访问原站。脚本主动设置 GHCR 镜像时会禁止自动回退。需要使用原有线路时可执行 `brew-native`，或直接调用 Homebrew 的可执行文件。
 - **校验失败**。脚本会终止当前操作，不会覆盖校验失败的已有缓存。请先核对软件版本、下载来源和 Homebrew 元数据。
 - **信任边界**。镜像服务可以看到所请求的公开 URL。请选用可信服务。文件校验依赖 Homebrew 元数据，无法替代对软件发布者的信任。
 

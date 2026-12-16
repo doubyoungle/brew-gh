@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export work PATH="$work:$PATH"
 export HOMEBREW_BOTTLE_DOMAIN=https://original.invalid
-unset HOMEBREW_ARTIFACT_DOMAIN BREW_GH_MIRROR BREW_GH_DOWNLOADER BREW_GH_CONNECTIONS BREW_GH_CONCURRENCY
+unset HOMEBREW_ARTIFACT_DOMAIN BREW_GH_MIRROR BREW_GH_DOWNLOADER BREW_GH_CONNECTIONS BREW_GH_CONCURRENCY BREW_GH_VENDOR
 # Start with no aria2c regardless of what the developer has installed.
 for tool in jq cat shasum cut mkdir mktemp ln mv rm unlink; do
   ln -s "$(command -v "$tool")" "$work/$tool"
@@ -28,6 +28,17 @@ case $1 in
     specs='{}'
     case $name in
       vendor) url=https://example.org/vendor.dmg ;;
+      direct) url=https://cdn.example.org/releases/App%202.dmg ;;
+      redirect) url=https://update.example.org/1.0/darwin-arm64/stable ;;
+      directpartial) url=https://cdn.example.org/partial.dmg ;;
+      directbad) url=https://cdn.example.org/corrupt.dmg ;;
+      signed) url='https://cdn.example.org/app.zip?expires=1' ;;
+      credentials) url=https://user:password@example.org/app.zip ;;
+      insecure) url=http://example.org/app.zip ;;
+      directheader) url=https://example.org/header.zip; specs='{"header":"private"}' ;;
+      uncheckedvendor) url=https://example.org/latest.dmg; sha=no_check ;;
+      othervendor) url=https://example.org/other.zip; tap=third/party ;;
+      unknownpath) url=https://github.com/test/repo/issues/1 ;;
       unchecked) sha=no_check ;;
       other) tap=third/party ;;
       private) url="$url?example=1" ;;
@@ -76,9 +87,11 @@ run 0 upgrade
 has 'outdated --json=v2 --cask'
 has 'upgrade | https://gh-proxy.org/v2/docker/ghcr.io | unset'
 has 'curl https://gh-proxy.org/https://github.com/test/app/releases/download/v1/app.dmg'
+has 'curl https://example.org/vendor.dmg'
+absent 'gh-proxy.org/https://example.org'
 has 'second.dmg'
 absent locked
-[[ $(grep -c '^curl ' "$work/log") == 2 && $(grep -c '^upgrade ' "$work/log") == 1 ]]
+[[ $(grep -c '^curl ' "$work/log") == 3 && $(grep -c '^upgrade ' "$work/log") == 1 ]]
 run 0 upgrade --cask --greedy --no-quit
 has 'outdated --json=v2 --cask --greedy'
 has 'upgrade --cask --greedy --no-quit | default | https://original.invalid'
@@ -186,6 +199,28 @@ done < "$input"
 exit "$status"
 ARIA
 chmod +x "$work/aria2c"
+run 0 fetch --cask signed credentials insecure directheader uncheckedvendor othervendor unknownpath
+absent 'aria2c '
+absent 'curl '
+BREW_GH_VENDOR=0 run 0 fetch direct
+absent 'aria2c '
+absent 'curl '
+FAKE_REPORT='{"casks":[{"name":"direct"},{"name":"redirect"},{"name":"directpartial"},{"name":"githubapp"}]}'
+BREW_GH_MIRROR=https://mirror.example.org run 0 --wrap upgrade --cask
+has 'queued https://cdn.example.org/releases/App%202.dmg'
+has 'queued https://update.example.org/1.0/darwin-arm64/stable'
+has 'queued https://mirror.example.org/https://github.com/test/githubapp/releases/download/v1/githubapp.dmg'
+has 'curl https://cdn.example.org/partial.dmg'
+absent 'mirror.example.org/https://cdn.example.org'
+[[ $(grep -c '^aria2c ' "$work/log") == 1 && $(grep -c '^queued ' "$work/log") == 4 ]]
+key=$(printf %s 'https://cdn.example.org/releases/App%202.dmg' | shasum -a 256 | cut -d ' ' -f1)
+[[ -f "$work/cache/downloads/$key--App%202.dmg" ]]
+run 0 --wrap upgrade --cask
+absent 'aria2c '
+absent 'curl '
+run 1 fetch directbad
+absent 'fetch directbad |'
+absent 'curl '
 FAKE_REPORT='{"casks":[{"name":"alpha"},{"name":"beta"},{"name":"partial"}]}'
 run 0 --wrap upgrade --cask
 has 'aria2c --no-conf --no-netrc'

@@ -2,13 +2,13 @@
 
 # brew-gh
 
-Speed up Homebrew downloads from GitHub with GH-Proxy.
+Download Homebrew packages with aria2, using GH-Proxy for GitHub and direct links for vendor sites.
 
 **English** · [简体中文](README_zh_CN.md)
 
 </div>
 
-A Homebrew mirror can speed up prebuilt packages while Mac apps hosted on GitHub Releases still download slowly. `brew-gh` handles those files when you install, reinstall, upgrade, or fetch packages.
+A Homebrew mirror can speed up prebuilt packages while Mac apps still download slowly. During installs, reinstalls, upgrades, and fetches, `brew-gh` queues eligible files from GitHub and software vendors together. Vendor URLs go directly to the publisher or its CDN, without a GH-Proxy prefix.
 
 The script checks each file against the SHA-256 checksum supplied by Homebrew before adding it to the Homebrew cache. Homebrew handles dependency resolution, installation, and upgrades. The script leaves Homebrew's source code, formulae, and casks unchanged.
 
@@ -92,13 +92,14 @@ With `--greedy`, Homebrew also checks casks that update themselves or use the ve
 
 ## Parallel downloads
 
-For eligible GitHub files, the script queues uncached URLs in one aria2 batch. By default, it downloads **up to 3 files at once with up to 4 connections per file**. Small files and servers without byte-range support may use fewer connections. The downloader name appears next to the mirror URL unless you pass `--quiet`.
+The script queues eligible GitHub and vendor files in one aria2 batch, skipping verified cache entries. By default, it downloads **up to 3 files at once with up to 4 connections per file**. Small files and servers without byte-range support may use fewer connections. The downloader name appears next to the destination host unless you pass `--quiet`.
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |
 | `BREW_GH_DOWNLOADER` | `auto` | `auto` and `aria2` prefer `aria2c` on `PATH`. Use `curl` to force sequential downloads. |
 | `BREW_GH_CONCURRENCY` | `3` | Maximum simultaneous files in aria2, from 1 to 16 |
 | `BREW_GH_CONNECTIONS` | `4` | Maximum connections per file in aria2, from 1 to 16 |
+| `BREW_GH_VENDOR` | `1` | Set to `0` to leave vendor downloads to Homebrew while keeping GitHub acceleration. |
 
 ```sh
 # Limit this upgrade to two files at once and four connections per file
@@ -106,6 +107,10 @@ BREW_GH_CONCURRENCY=2 BREW_GH_CONNECTIONS=4 brew-gh upgrade --cask
 
 # Use curl for one command
 BREW_GH_DOWNLOADER=curl brew-gh fetch --cask rectangle
+
+# Fetch from the vendor with aria2, or let Homebrew handle vendor files for one upgrade
+brew-gh fetch --cask appcleaner
+BREW_GH_VENDOR=0 brew-gh upgrade --cask
 ```
 
 These settings apply only to files prefetched by `brew-gh`. Homebrew still downloads bottles and metadata itself. The script ignores the user's aria2 configuration and netrc file. Every completed file must pass the same SHA-256 check regardless of downloader.
@@ -124,10 +129,10 @@ BREW_GH_MIRROR=https://mirror.example.org brew-gh fetch --cask rectangle
 
 ## Coverage and failure handling
 
-- **Public files.** The script reads metadata from the official `homebrew/cask` and `homebrew/core` taps using `brew info --json=v2`. It prefetches matching GitHub release assets, source archives, and files on `raw.githubusercontent.com` only when Homebrew provides a fixed SHA-256 checksum.
+- **Public files.** The script reads metadata from the official `homebrew/cask` and `homebrew/core` taps using `brew info --json=v2`. It requires a fixed SHA-256 checksum. Matching GitHub release assets, source archives, and Raw files use the configured mirror. Eligible HTTPS links to vendor files use the original URL from the package metadata.
 - **Dependencies.** The script recursively checks declared cask dependencies. Homebrew downloads bottled formula dependencies through the selected mirror. Dynamically generated resources, patches, and some build dependencies may use their original sources.
-- **Direct downloads.** Homebrew handles third-party taps, vendor sites, URLs with query strings, files requiring custom authentication headers, and casks without fixed checksums. Options such as `--HEAD`, `--all-platforms`, and `fetch --force` skip prefetching.
-- **Mirror failures.** If aria2 leaves a file unfinished, the script retries just that file with curl through the same mirror. If curl also fails, Homebrew may fetch it from the original host. When the script sets the GHCR mirror, it disables automatic fallback for bottles. Use `brew-native` or the Homebrew executable directly to bypass the script.
+- **Handled by Homebrew.** Third-party taps, plain HTTP links, URLs with credentials or query strings, custom authentication headers, and casks without fixed checksums (`no_check`) skip prefetching. So do options such as `--HEAD`, `--all-platforms`, and `fetch --force`.
+- **Download failures.** If aria2 leaves a file unfinished, the script retries just that file with curl using the same vendor or mirror URL. If curl also fails, Homebrew may fetch it from the original host. When the script sets the GHCR mirror, it disables automatic fallback for bottles. Use `brew-native` or the Homebrew executable directly to bypass the script.
 - **Checksum mismatches.** The script stops and leaves existing cache entries untouched. Check the package version, download source, and Homebrew metadata before retrying.
 - **Privacy and trust.** The mirror can see the public URLs you request. Choose a service you trust. Checksums verify that files match Homebrew's metadata. You still need to trust the software publisher.
 
